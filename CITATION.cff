@@ -7,5 +7,5 @@ authors:
 version: 1.0.0
 date-released: 2027-01-07
 license: MIT
-repository-code: "https://github.com/USERNAME/ic-profiles-bch-survival"
+repository-code: "https://github.com/ccamesellelago-code/ic-profiles-bch-survival"
 keywords: [latent profile analysis, BCH, three-step, survival analysis, competing risks, intrinsic capacity, LASA]
