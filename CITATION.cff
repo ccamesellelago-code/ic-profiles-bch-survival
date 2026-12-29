@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below."
+title: "Intrinsic capacity profiles, mortality and incident disability: BCH three-step survival analysis in R"
+authors:
+  - family-names: Cameselle-Lago
+    given-names: Candela
+version: 1.0.0
+date-released: 2027-01-07
+license: MIT
+repository-code: "https://github.com/USERNAME/ic-profiles-bch-survival"
+keywords: [latent profile analysis, BCH, three-step, survival analysis, competing risks, intrinsic capacity, LASA]
