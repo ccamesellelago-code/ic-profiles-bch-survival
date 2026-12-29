@@ -1,0 +1,458 @@
+---
+title: "Intrinsic capacity profiles at T1 and incident disability: discrete-time survival with death as a competing risk"
+author: "Candela Cameselle-Lago"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+root <- if (file.exists("R/setup.R")) "." else ".."
+knitr::opts_knit$set(root.dir = normalizePath(root))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+```{r libs}
+source("R/setup.R"); source("R/functions.R")
+set.seed(seed)
+cat("Data source:", data_source, if (data_source == "simulated") "(synthetic data: results have no substantive meaning)", "\n")
+```
+
+# 1. Aims and analysis plan
+
+**Aim.** Estimate the association between the IC profile at T1 (wave H, 2011-12) and incident disability at T2-T4 (waves I, J, K), with death as a competing risk, on the relative and absolute scales. Secondary aims as in the mortality report (age group; modal vs BCH).
+
+**Population.** People assigned to Intermediate or High IC without disability at T1. Low IC is excluded because most people in this profile already have disability at T1 (sensitivity analysis with the 3 × 3 matrix in section 9.3).
+
+**Models** on person-interval data:
+
+-   **Discrete-time complementary log-log model** (Prentice and Gloeckler 1978): **cause-specific HR**, equivalent to a grouped-time Cox model. A person who dies leaves the risk set in that interval. Main relative measure.
+-   **Multinomial model** (no event / disability / death without disability) in each interval: gives the **cumulative incidence** of disability accounting for death.
+
+**Outcome.** First follow-up wave with severe difficulty or inability (answer 1-2 on a 5-point scale) in at least one of seven functional limitation activities. Censoring at the first wave without information.
+
+# 2. Data, classification matrix and sample
+
+```{r sample}
+base <- read_base()
+post2 <- make_post2(base); D2 <- attr(post2, "D")      # 2 x 2 matrix from all assigned to Intermediate/High (LPA sample)
+elig <- base %>% filter(class_H %in% lev2, disab_H %in% 0, vital_known %in% TRUE)
+prep_ar <- function(d) d %>% left_join(post2 %>% select(RespNr, all_of(c(prob2, bch2))), by = "RespNr") %>%
+  mutate(true_class = factor(as.character(class_H), levels = ref2),
+         age_group = factor(ifelse(hage < 75, "<75", ">=75"), levels = c("<75", ">=75")))
+at_risk   <- elig %>% filter(if_all(all_of(m1_covs), ~ !is.na(.x))) %>% prep_ar()     # main sample
+at_risk_s <- elig %>% filter(if_all(all_of(all_covs), ~ !is.na(.x))) %>% prep_ar()    # sensitivity sample (M2-M3)
+n_cov <- nrow(at_risk)
+pp <- make_pp(at_risk); pp_s <- make_pp(at_risk_s)
+at_risk <- at_risk %>% filter(RespNr %in% pp$RespNr); at_risk_s <- at_risk_s %>% filter(RespNr %in% pp_s$RespNr)
+
+tibble(Step = c("Profile at T1 (LPA sample)", "No disability at T1", "  of whom Intermediate or High IC", "  known vital status",
+                "  complete M1 covariates", "  at least one follow-up wave (main sample)", "  complete covariates for M2-M3 (sensitivity sample)"),
+       n = c(nrow(base), sum(base$disab_H %in% 0), sum(base$disab_H %in% 0 & base$class_H %in% lev2), nrow(elig),
+             n_cov, nrow(at_risk), nrow(at_risk_s))) %>% kt(caption = "Participant flow")
+cat("Main sample:", nrow(at_risk), "people,", sum(pp$event), "disability cases,", sum(pp$state == "Death"), "deaths without disability\n")
+knitr::kable(D2, digits = 3, caption = "2 × 2 classification matrix D (rows: true; columns: assigned), posteriors renormalised within Intermediate/High")
+```
+
+**Probability of truly being Low IC in the at-risk population.** The 2 × 2 matrix assumes that nobody in the at-risk population is truly Low IC.
+
+```{r p_low}
+bind_rows(at_risk %>% group_by(Assigned = as.character(class_H)), at_risk %>% mutate(Assigned = "Total") %>% group_by(Assigned)) %>%
+  summarise(n = n(), mean_p_low = mean(prob_low_H), pct_p_low_above_0.2 = 100 * mean(prob_low_H > 0.2), max_p_low = max(prob_low_H),
+            .groups = "drop") %>% kt(digits = 3, caption = "Posterior probability of Low IC in the at-risk population")
+```
+
+# 3. Descriptives
+
+```{r table1}
+at_risk %>% mutate(class_H = droplevels(class_H)) %>% group_by(Profile = class_H) %>%
+  summarise(n = n(), `Age, mean (SD)` = sprintf("%.1f (%.1f)", mean(hage), sd(hage)), `Women, %` = round(100 * mean(sex == "female"), 1),
+            `Low education, %` = round(100 * mean(education_cat == "Low"), 1), `Chronic diseases, mean` = round(mean(HNOCHROT), 2),
+            `Loneliness, mean` = round(mean(Hlo, na.rm = TRUE), 2), .groups = "drop") %>%
+  kt(caption = "Table 1. Characteristics at T1 of the at-risk population by modal profile")
+
+base %>% filter(!is.na(disab_H)) %>% group_by(age_group5, class_H) %>% summarise(n = n(), disabled = sum(disab_H), .groups = "drop") %>%
+  mutate(pct = 100 * disabled / n, low = 100 * wilson(disabled, n)[, "low"], high = 100 * wilson(disabled, n)[, "high"]) %>%
+  ggplot(aes(age_group5, pct, colour = class_H, group = class_H)) + geom_line(position = position_dodge(width = 0.4)) +
+  geom_pointrange(aes(ymin = low, ymax = high), position = position_dodge(width = 0.4)) + scale_colour_manual(values = ic_colours) +
+  labs(x = "Age at T1 (years)", y = "% with disability at T1 (95% CI)", colour = NULL,
+       title = "Prevalence of disability at T1 by age and profile") + theme_minimal() + theme(legend.position = "bottom")
+
+pp %>% count(Wave = period, Profile = class_H, state) %>% pivot_wider(names_from = state, values_from = n, values_fill = 0) %>%
+  kt(caption = "State at the end of each interval (people at risk at the start of the interval)")
+pp %>% group_by(Profile = class_H, period) %>% summarise(h_dis = mean(state == "Disability"), h_dth = mean(state == "Death"), .groups = "drop") %>%
+  group_by(Profile) %>% mutate(S_prev = lag(cumprod(1 - h_dis - h_dth), default = 1), cif = cumsum(S_prev * h_dis)) %>% ungroup() %>%
+  transmute(Profile, Wave = period, cif = round(100 * cif, 1)) %>% pivot_wider(names_from = Wave, values_from = cif) %>%
+  kt(caption = "Crude cumulative incidence of disability (%), accounting for death")
+```
+
+# 4. Sequential adjustment
+
+Same model sequence as for mortality: crude, age + sex, + education, **M1 (main: + chronic diseases)**; M2 (+ loneliness) and M3 (+ lifestyle) in the complete-covariate sample, compared with M1 refitted in that sample.
+
+```{r models}
+age_knots <- attr(ns(at_risk$hage, df = 3), "knots"); age_bknots <- range(at_risk$hage)
+age_term  <- "ns(hage, knots = age_knots, Boundary.knots = age_bknots)"
+model_set <- c(crude = "", age_sex = paste(age_term, "+ sex"), age_sex_edu = paste(age_term, "+ sex + education_cat"),
+               M1 = paste(age_term, "+ sex + education_cat + HNOCHROT"),
+               M2 = paste(age_term, "+ sex + education_cat + HNOCHROT + Hlo"),
+               M3 = paste(age_term, "+ sex + education_cat + HNOCHROT + Hlo + bmi_cat + smoking + alcohol + pa_cat"))
+rhs <- function(covs, prof = "true_class") if (nzchar(covs)) paste(prof, "+", covs) else prof
+f_dis <- function(covs, prof = "true_class", y = "event")
+  as.formula(paste(y, "~ period", if (!is.null(prof)) paste("+", prof) else "", if (nzchar(covs)) paste("+", covs) else ""))
+fit_set <- function(d, covs, y = "event") { f <- f_dis(covs, y = y)
+  list(glm = glm(f, family = binomial("cloglog"), data = d, control = glm.control(epsilon = 1e-12, maxit = 100)),
+       modal = bch_glm(f, modal_w(d), binomial("cloglog")), bch = bch_glm(f, expand_bch(d, lev2, bch2, ref2), binomial("cloglog"))) }
+
+fits   <- map(model_set[c("crude", "age_sex", "age_sex_edu", "M1")], ~ fit_set(pp, .x))
+fits_s <- map(model_set[c("M1", "M2", "M3")], ~ fit_set(pp_s, .x))
+stopifnot(max(abs(coef(fits$M1$glm) - fits$M1$modal$coef)) < 1e-5)   # bch_glm with weights = 1 reproduces glm()
+
+hr_of <- function(fl, sample) imap_dfr(fl, ~ bind_rows(hr_table(.x$modal, "Modal"), hr_table(.x$bch, "BCH")) %>%
+  mutate(adjustment = .y, sample = sample, .before = 1))
+hr_seq <- bind_rows(hr_of(fits, "Main"), hr_of(fits_s, "Sensitivity"))
+hr_seq %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(sample, adjustment, model, `HR (95% CI)`) %>%
+  pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+  kt(caption = paste0("Table 2. Cause-specific HR of disability, Intermediate vs High IC (main sample n = ", nrow(at_risk),
+                      ", cases = ", sum(pp$event), "; sensitivity sample n = ", nrow(at_risk_s), ", cases = ", sum(pp_s$event), ")"))
+
+step_tab <- function(fl, sample) { nm <- names(fl)
+  map_dfr(2:length(nm), function(i) { a <- fl[[nm[i - 1]]]; b <- fl[[nm[i]]]
+    lr <- anova(a$glm, b$glm, test = "LRT"); wb <- step_wald(b$bch, a$bch)
+    tibble(sample = sample, step = paste(nm[i - 1], "->", nm[i]), df = lr$Df[2], chi2_LRT_modal = lr$Deviance[2],
+           p_LRT_modal = lr$`Pr(>Chi)`[2], chi2_Wald_BCH = wb["chi2"], p_Wald_BCH = wb["p_value"], delta_AIC = AIC(b$glm) - AIC(a$glm)) }) }
+bind_rows(step_tab(fits, "Main"), step_tab(fits_s, "Sensitivity")) %>%
+  mutate(across(starts_with("p_"), ~ format.pval(.x, digits = 2, eps = 0.001))) %>% kt(digits = 2, caption = "Test of each adjustment step")
+```
+
+## 4.1 Death as a competing risk (multinomial model, M1)
+
+```{r multinomial}
+f_mn <- as.formula(paste("state ~ period +", rhs(model_set["M1"])))
+mn_modal <- bch_multinom(f_mn, modal_w(pp)); mn_bch <- bch_multinom(f_mn, expand_bch(pp, lev2, bch2, ref2))
+mn_table <- function(fit, label) bind_rows(
+  hr_table(fit, label, "^Disability:true_class") %>% mutate(outcome = "Disability", .before = 1),
+  hr_table(fit, label, "^Death:true_class") %>% mutate(outcome = "Death without disability", .before = 1))
+mn_tab <- bind_rows(mn_table(mn_modal, "Modal"), mn_table(mn_bch, "BCH")) %>% rename(OR = HR)
+mn_tab %>% kt(caption = "Table 3. Multinomial model (M1): OR vs no event, Intermediate vs High IC")
+```
+
+## 4.2 Validation with negative weights
+
+Saturated models in the first interval (T1-T2), where everybody is at risk, compared with the closed-form BCH estimate Σ w~is~ y~i~ / Σ w~is~.
+
+```{r bch_check}
+p1 <- pp %>% filter(period == "I"); pb <- expand_bch(p1, lev2, bch2, ref2)
+closed <- function(y) setNames(sapply(bch2, function(w) sum(p1[[w]] * y) / sum(p1[[w]])), lev2)
+c_dis <- closed(p1$state == "Disability"); c_dth <- closed(p1$state == "Death")
+g_chk <- bch_glm(event ~ 0 + true_class, pb, binomial("cloglog"))
+b_chk <- bch_multinom(state ~ 0 + true_class, pb)$coef
+mn_p <- t(sapply(ref2, function(s) {
+  e1 <- exp(unname(b_chk[paste0("Disability:true_class", s)])); e2 <- exp(unname(b_chk[paste0("Death:true_class", s)]))
+  c(dis = e1 / (1 + e1 + e2), dth = e2 / (1 + e1 + e2)) }))
+chk <- tibble(profile = ref2, closed_disability = unname(c_dis[ref2]), cloglog = 1 - exp(-exp(unname(g_chk$coef))),
+              multinom_disability = unname(mn_p[, "dis"]), closed_death = unname(c_dth[ref2]), multinom_death = unname(mn_p[, "dth"]))
+stopifnot(max(abs(chk$closed_disability - chk$cloglog)) < 1e-6, max(abs(chk$closed_disability - chk$multinom_disability)) < 1e-6,
+          max(abs(chk$closed_death - chk$multinom_death)) < 1e-6)
+kt(chk, digits = 4, caption = paste0("Validation with negative weights, interval T1-T2 (n = ", nrow(p1), "). ",
+                                     "People with a negative weight: ", sum(rowSums(as.matrix(p1[bch2]) < 0) > 0)))
+```
+
+# 5. Model assumptions (M1)
+
+```{r assumptions}
+m1 <- fits$M1$glm
+f_lin <- event ~ period + true_class + hage + sex + education_cat + HNOCHROT
+m_lin <- glm(f_lin, family = binomial("cloglog"), data = pp)
+m_age <- glm(update(f_lin, . ~ . - hage + ns(hage, df = 3)), family = binomial("cloglog"), data = pp)
+m_chr <- glm(update(f_lin, . ~ . - HNOCHROT + ns(HNOCHROT, df = 3)), family = binomial("cloglog"), data = pp)
+m_int <- glm(update(formula(m1), . ~ . + period:true_class), family = binomial("cloglog"), data = pp)
+tibble(test = c("Age: spline vs linear", "Chronic diseases: spline vs linear", "Proportionality: profile × interval (modal)"),
+       p_value = c(anova(m_lin, m_age, test = "LRT")$`Pr(>Chi)`[2], anova(m_lin, m_chr, test = "LRT")$`Pr(>Chi)`[2],
+                   anova(m1, m_int, test = "LRT")$`Pr(>Chi)`[2])) %>% kt(caption = "Functional form and proportionality (likelihood ratio)")
+
+pp_bch_p <- expand_bch(pp, lev2, bch2, ref2)
+for (w in waves_fu) pp_bch_p[[paste0("Int_", w)]] <- as.numeric(pp_bch_p$true_class == "Intermediate IC" & pp_bch_p$period == w)
+fit_per <- bch_glm(as.formula(paste("event ~ period + Int_I + Int_J + Int_K +", model_set["M1"])), pp_bch_p, binomial("cloglog"))
+hr_table(fit_per, "BCH", "^Int_") %>% mutate(interval = paste("T1 ->", waves_fu)) %>% select(interval, HR, ci_low, ci_high) %>%
+  kt(digits = 2, caption = paste0("HR by interval (BCH). Wald test of equality: p = ",
+                                  signif(wald_test(fit_per, L_of(fit_per, list(c("Int_J", "Int_I"), c("Int_K", "Int_I"))))["p_value"], 2)))
+tibble(link = c("cloglog", "logit"), AIC = c(AIC(m1), AIC(glm(formula(m1), family = binomial("logit"), data = pp)))) %>%
+  kt(digits = 1, caption = "Link function")
+```
+
+# 6. Absolute measures (M1)
+
+Standardised cumulative incidence of disability up to T4 (g-computation on the multinomial model) and risk difference vs High IC (extra cases per 100). 95% CIs by simulation of the coefficients (`r n_sim` draws).
+
+```{r absolute, fig.height=4}
+cif_main <- bind_rows(gcomp_cif(mn_modal, at_risk) %>% mutate(method = "Modal"), gcomp_cif(mn_bch, at_risk) %>% mutate(method = "BCH")) %>%
+  mutate(method = factor(method, levels = c("Modal", "BCH")))
+cif_main %>% filter(wave == "K") %>%
+  mutate(`Cumulative incidence to T4, % (95% CI)` = fmt_pct(cif, ci_low, ci_high),
+         `Extra cases per 100 (95% CI)` = ifelse(profile == "High IC", "ref", fmt_pct(rd, rd_ci_low, rd_ci_high))) %>%
+  select(profile, method, starts_with("Cumulative"), starts_with("Extra")) %>%
+  pivot_wider(names_from = method, values_from = c(starts_with("Cumulative"), starts_with("Extra")), names_glue = "{.value}: {method}") %>%
+  kt(caption = "Table 4. Standardised cumulative incidence of disability to T4 and risk difference (M1)")
+cif_main %>% ggplot(aes(wave, 100 * cif, colour = profile, group = profile)) + geom_line(position = position_dodge(width = 0.2)) +
+  geom_pointrange(aes(ymin = 100 * ci_low, ymax = 100 * ci_high), position = position_dodge(width = 0.2)) +
+  facet_wrap(~ method) + scale_colour_manual(values = ic_colours) +
+  labs(x = "Follow-up wave", y = "Cumulative incidence of disability (%)", colour = NULL, title = "Standardised cumulative incidence (M1)") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+# 7. Modal assignment vs BCH
+
+```{r modal_bch}
+hr_seq %>% select(sample, adjustment, model, HR) %>% pivot_wider(names_from = model, values_from = HR) %>%
+  mutate(`HR modal / HR BCH` = Modal / BCH) %>% kt(digits = 2, caption = "Table 5. HR modal vs BCH by adjustment")
+```
+
+# 8. Discrimination: added value of the profile
+
+Modal assignment; two references (age + sex; M1 without the profile).
+
+-   **Main: cause-specific Delta C.** Harrell's C of the cloglog model, death censored in the interval in which it occurs.
+-   **Sensitivity: Delta AUC with competing risks to T4.** Ranking by predicted cumulative incidence of disability to T4 (multinomial model). Cases: disability at T2-T4. Controls: event-free at T4 or dead without disability, who count as non-cases over the whole horizon (Wolbers et al. 2009). People lost before T4 without an event are excluded from this index.
+
+95% CIs by bootstrap of participants (`r n_boot` replicates), refitting the models in each replicate.
+
+```{r discrimination}
+ref_terms <- c(`Age + sex` = paste(age_term, "+ sex"), `M1 without profile` = model_set[["M1"]])
+person <- pp %>% group_by(RespNr) %>% summarise(t = as.integer(last(period)), e = last(event),
+                                               k_status = case_when(any(state == "Disability") ~ 1L, any(state == "Death") ~ 0L,
+                                                                    last(period) == "K" ~ 0L, TRUE ~ NA_integer_), .groups = "drop") %>%
+  left_join(at_risk, by = "RespNr")
+harrell <- function(fit, d) { X <- model.matrix(delete.response(terms(fit)), d %>% mutate(period = factor("I", levels = waves_fu)))
+  lp <- drop(X %*% coef(fit)); unname(concordance(Surv(d$t, d$e) ~ lp, reverse = TRUE)$concordance) }
+cif_K <- function(fit, d) {
+  nd <- tidyr::expand_grid(d %>% select(-any_of("period")), tibble(period = factor(waves_fu, levels = waves_fu)))
+  cif_from_multinom(model.matrix(delete.response(terms(fit$formula)), nd), fit$coef)[length(waves_fu), ] }
+auc <- function(score, y) { s1 <- score[y == 1]; s0 <- score[y == 0]; mean(outer(s1, s0, ">") + 0.5 * outer(s1, s0, "==")) }
+disc_once <- function(ppd, pers) map_dfr(names(ref_terms), function(nm) {
+  covs <- ref_terms[[nm]]
+  g0 <- glm(f_dis(covs, prof = NULL), family = binomial("cloglog"), data = ppd)
+  g1 <- glm(f_dis(covs), family = binomial("cloglog"), data = ppd)
+  m0 <- bch_multinom(as.formula(paste("state ~ period +", covs)), modal_w(ppd))
+  m1 <- bch_multinom(as.formula(paste("state ~ period +", rhs(covs))), modal_w(ppd))
+  pk <- pers %>% filter(!is.na(k_status))
+  tibble(reference = nm, C_ref = harrell(g0, pers), C_profile = harrell(g1, pers),
+         AUC_ref = auc(cif_K(m0, pk), pk$k_status), AUC_profile = auc(cif_K(m1, pk), pk$k_status))
+})
+disc_point <- disc_once(pp, person)
+ids <- unique(pp$RespNr)
+disc_boot <- map_dfr(seq_len(n_boot), function(b) {
+  s <- tibble(RespNr = sample(ids, replace = TRUE)) %>% mutate(.bid = row_number())
+  ppb <- s %>% left_join(pp, by = "RespNr", relationship = "many-to-many") %>% mutate(RespNr = .bid)
+  pb  <- s %>% left_join(person, by = "RespNr") %>% mutate(RespNr = .bid)
+  tryCatch(disc_once(ppb, pb) %>% mutate(b = b), error = function(e) NULL)
+})
+disc_tab <- disc_point %>% mutate(dC = C_profile - C_ref, dAUC = AUC_profile - AUC_ref) %>%
+  left_join(disc_boot %>% mutate(dC = C_profile - C_ref, dAUC = AUC_profile - AUC_ref) %>% group_by(reference) %>%
+              summarise(dC_low = quantile(dC, .025), dC_high = quantile(dC, .975),
+                        dAUC_low = quantile(dAUC, .025), dAUC_high = quantile(dAUC, .975), n_boot_ok = n()), by = "reference")
+disc_tab %>% transmute(reference, C_ref, C_profile, `Delta C (95% CI)` = sprintf("%.3f (%.3f to %.3f)", dC, dC_low, dC_high),
+                       AUC_ref, AUC_profile, `Delta AUC to T4 (95% CI)` = sprintf("%.3f (%.3f to %.3f)", dAUC, dAUC_low, dAUC_high), n_boot_ok) %>%
+  kt(caption = paste0("Table 6. Discrimination with and without the profile (modal assignment). AUC to T4: n = ",
+                      sum(!is.na(person$k_status)), " with known status at T4"))
+```
+
+# 9. Sensitivity analyses
+
+## 9.1 Classification matrix computed in the at-risk population
+
+```{r sens_D}
+post2_ar <- make_post2(base %>% filter(RespNr %in% at_risk$RespNr)); D2_ar <- attr(post2_ar, "D")
+knitr::kable(D2_ar, digits = 3, caption = "2 × 2 matrix D in the at-risk population")
+swap_w <- function(d, w) d %>% select(-all_of(bch2)) %>% left_join(w %>% select(RespNr, all_of(bch2)), by = "RespNr")
+pp_ar <- swap_w(pp, post2_ar); at_risk_ar <- swap_w(at_risk, post2_ar)
+glm_ar <- bch_glm(f_dis(model_set[["M1"]]), expand_bch(pp_ar, lev2, bch2, ref2), binomial("cloglog"))
+mn_ar  <- bch_multinom(f_mn, expand_bch(pp_ar, lev2, bch2, ref2))
+cif_ar <- gcomp_cif(mn_ar, at_risk_ar) %>% filter(wave == "K", profile != "High IC")
+cif_bchK <- cif_main %>% filter(wave == "K", profile != "High IC", method == "BCH")
+tibble(`Matrix D` = c("Whole LPA sample (main)", "At-risk population"),
+       `HR disability (95% CI)` = c(with(hr_table(fits$M1$bch, ""), fmt(HR, ci_low, ci_high)), with(hr_table(glm_ar, ""), fmt(HR, ci_low, ci_high))),
+       `Extra cases per 100 to T4` = c(fmt_pct(cif_bchK$rd, cif_bchK$rd_ci_low, cif_bchK$rd_ci_high), fmt_pct(cif_ar$rd, cif_ar$rd_ci_low, cif_ar$rd_ci_high))) %>%
+  kt(caption = "Table 7. BCH (M1) with D from the whole LPA sample and from the at-risk population")
+```
+
+## 9.2 Composite outcome: disability or death
+
+```{r sens_composite}
+comp <- fit_set(pp, model_set[["M1"]], y = "event2")
+bind_rows(hr_table(fits$M1$modal, "Modal") %>% mutate(outcome = "Disability (main)"), hr_table(fits$M1$bch, "BCH") %>% mutate(outcome = "Disability (main)"),
+          hr_table(comp$modal, "Modal") %>% mutate(outcome = "Disability or death"), hr_table(comp$bch, "BCH") %>% mutate(outcome = "Disability or death")) %>%
+  mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(outcome, model, `HR (95% CI)`) %>%
+  pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>% kt(caption = "Table 8. HR Intermediate vs High IC (M1): disability and composite outcome")
+```
+
+## 9.3 3 × 3 matrix, keeping Low IC as a latent class
+
+People assigned to Low IC without disability at T1 are added, so that the 3 × 3 matrix of the whole LPA sample (the one used for mortality) can be inverted. The Low IC coefficient is not interpreted (very few cases).
+
+```{r sens_D3}
+w3 <- bch_weights(base %>% select(RespNr, class_H, all_of(prob3)) %>% mutate(class_H = as.character(class_H)), lev3, prob3, bch3)
+at_risk3 <- base %>% filter(disab_H %in% 0, vital_known %in% TRUE) %>% filter(if_all(all_of(m1_covs), ~ !is.na(.x))) %>%
+  left_join(w3 %>% select(RespNr, all_of(bch3)), by = "RespNr") %>%
+  mutate(true_class = factor(as.character(class_H), levels = ref3), age_group = factor(ifelse(hage < 75, "<75", ">=75"), levels = c("<75", ">=75")))
+pp3 <- make_pp(at_risk3); at_risk3 <- at_risk3 %>% filter(RespNr %in% pp3$RespNr)
+f3 <- f_dis(model_set[["M1"]])
+g3_modal <- bch_glm(f3, modal_w(pp3), binomial("cloglog"))
+g3_bch <- tryCatch(bch_glm(f3, expand_bch(pp3, lev3, bch3, ref3), binomial("cloglog")),
+                   error = function(e) { message("3 x 3 BCH not estimable: ", conditionMessage(e)); NULL })
+bind_rows(hr_table(fits$M1$modal, "Modal") %>% mutate(analysis = "Main: 2 profiles, 2 × 2 matrix"),
+          hr_table(fits$M1$bch, "BCH") %>% mutate(analysis = "Main: 2 profiles, 2 × 2 matrix"),
+          hr_table(g3_modal, "Modal") %>% mutate(analysis = "Sensitivity: 3 profiles, 3 × 3 matrix"),
+          if (!is.null(g3_bch)) hr_table(g3_bch, "BCH") %>% mutate(analysis = "Sensitivity: 3 profiles, 3 × 3 matrix")) %>%
+  mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(analysis, term, model, `HR (95% CI)`) %>%
+  pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+  kt(caption = paste0("Table 8b. Disability HR vs High IC (M1), 2 × 2 vs 3 × 3 matrix (n = ", nrow(at_risk3), ", cases = ", sum(pp3$event),
+                      "). The Low IC HR is not interpreted"))
+```
+
+# 10. Age group
+
+## 10.1 Profile × age-group interaction
+
+```{r age_int}
+add_int <- function(d) d %>% mutate(Int_s1 = as.numeric(true_class == "Intermediate IC" & age_group == "<75"),
+                                    Int_s2 = as.numeric(true_class == "Intermediate IC" & age_group == ">=75"))
+covs_m1g <- paste(model_set[["M1"]], "+ age_group")
+pp_i <- add_int(pp); pp_bch_i <- add_int(expand_bch(pp, lev2, bch2, ref2))
+g_noint <- glm(as.formula(paste("event ~ period + true_class +", covs_m1g)), family = binomial("cloglog"), data = pp)
+g_int   <- glm(as.formula(paste("event ~ period + true_class * age_group +", model_set[["M1"]])), family = binomial("cloglog"), data = pp)
+f_int_g <- as.formula(paste("event ~ period + Int_s1 + Int_s2 +", covs_m1g))
+int_modal <- bch_glm(f_int_g, modal_w(pp_i), binomial("cloglog")); int_bch <- bch_glm(f_int_g, pp_bch_i, binomial("cloglog"))
+lr <- anova(g_noint, g_int, test = "LRT")
+bind_rows(tibble(method = "Modal (LRT)", chi2 = lr$Deviance[2], df = lr$Df[2], p_value = lr$`Pr(>Chi)`[2]),
+          as_tibble(as.list(wald_test(int_modal, L_of(int_modal, list(c("Int_s2", "Int_s1")))))) %>% mutate(method = "Modal (Wald)", .before = 1),
+          as_tibble(as.list(wald_test(int_bch, L_of(int_bch, list(c("Int_s2", "Int_s1")))))) %>% mutate(method = "BCH (Wald)", .before = 1)) %>%
+  kt(caption = "Table 9. Test of the profile × age-group interaction")
+hr_age <- bind_rows(hr_table(int_modal, "Modal", "^Int_s"), hr_table(int_bch, "BCH", "^Int_s")) %>% mutate(group = ifelse(term == "Int_s1", "<75", ">=75"))
+hr_age %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(method = model, group, `HR (95% CI)`) %>%
+  pivot_wider(names_from = group, values_from = `HR (95% CI)`) %>% kt(caption = "Table 10. Disability HR, Intermediate vs High IC, by age group")
+```
+
+## 10.2 Absolute scale by age group
+
+```{r age_abs, fig.height=4}
+f_mn_int <- as.formula(paste("state ~ period + Int_s1 + Int_s2 +", covs_m1g))
+mn_int_modal <- bch_multinom(f_mn_int, modal_w(pp_i)); mn_int_bch <- bch_multinom(f_mn_int, pp_bch_i)
+cif_age <- bind_rows(gcomp_cif(mn_int_modal, at_risk, add_int, by = "age_group", keep_sims = TRUE) %>% mutate(method = "Modal"),
+                     gcomp_cif(mn_int_bch, at_risk, add_int, by = "age_group", keep_sims = TRUE) %>% mutate(method = "BCH")) %>%
+  mutate(method = factor(method, levels = c("Modal", "BCH")))
+cif_age %>% filter(wave == "K") %>%
+  mutate(`Cumulative incidence to T4, %` = fmt_pct(cif, ci_low, ci_high),
+         `Extra cases per 100` = ifelse(profile == "High IC", "ref", fmt_pct(rd, rd_ci_low, rd_ci_high))) %>%
+  select(method, group, profile, starts_with("Cumulative"), starts_with("Extra")) %>%
+  kt(caption = "Table 11. Standardised cumulative incidence to T4 and risk difference by age group")
+add_int_tab <- cif_age %>% filter(wave == "K", profile != "High IC") %>% group_by(method) %>%
+  summarise(RD_under75 = 100 * rd[group == "<75"], RD_75plus = 100 * rd[group == ">=75"],
+            d = list(100 * (.rd_sims[[which(group == ">=75")]] - .rd_sims[[which(group == "<75")]])), .groups = "drop") %>%
+  mutate(additive_interaction = RD_75plus - RD_under75, ci_low = map_dbl(d, ~ quantile(.x, .025)), ci_high = map_dbl(d, ~ quantile(.x, .975))) %>%
+  select(-d)
+add_int_tab %>% kt(digits = 1, caption = "Table 12. Additive interaction to T4 (≥ 75 − < 75, cases per 100)")
+cif_age <- cif_age %>% select(-.sims, -.rd_sims)
+```
+
+## 10.3 Sensitivity: models stratified by age group
+
+```{r age_strat}
+covs_strat <- "ns(hage, df = 2) + sex + education_cat + HNOCHROT"
+strat_tab <- map_dfr(c("<75", ">=75"), function(g) {
+  d <- pp %>% filter(age_group == g); f <- f_dis(covs_strat)
+  d_g <- swap_w(d, make_post2(base %>% filter(RespNr %in% unique(d$RespNr))))
+  bind_rows(hr_table(bch_glm(f, modal_w(d), binomial("cloglog")), "Modal"),
+            hr_table(bch_glm(f, expand_bch(d, lev2, bch2, ref2), binomial("cloglog")), "BCH (global D)"),
+            hr_table(bch_glm(f, expand_bch(d_g, lev2, bch2, ref2), binomial("cloglog")), "BCH (group D)")) %>% mutate(group = g)
+})
+strat_tab %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(model, group, `HR (95% CI)`) %>%
+  pivot_wider(names_from = group, values_from = `HR (95% CI)`) %>% kt(caption = "Table 13. HR Intermediate vs High IC in models stratified by age group")
+```
+
+## 10.4 Sensitivity: continuous age
+
+```{r age_cont, fig.height=4}
+int_lin <- "I((true_class == 'Intermediate IC') * (hage - 75))"
+f_cont <- as.formula(paste("event ~ period + true_class +", int_lin, "+", model_set[["M1"]]))
+cont_fits <- compact(list(
+  Modal = tryCatch(bch_glm(f_cont, modal_w(pp), binomial("cloglog")), error = function(e) NULL),
+  BCH   = tryCatch(bch_glm(f_cont, expand_bch(pp, lev2, bch2, ref2), binomial("cloglog")), error = function(e) NULL)))
+ages <- with(at_risk %>% filter(class_H == "Intermediate IC"), seq(quantile(hage, .05), quantile(hage, .95), length.out = 30))
+ref_cov <- tibble(sex = factor("male", levels = levels(at_risk$sex)), education_cat = factor("Low", levels = levels(at_risk$education_cat)),
+                  HNOCHROT = 0, period = factor("I", levels = waves_fu))
+hr_curve <- function(fit, f, label) { rhs_t <- delete.response(terms(f))
+  nd1 <- ref_cov %>% slice(rep(1, length(ages))) %>% mutate(hage = ages, true_class = factor("Intermediate IC", levels = ref2))
+  X <- model.matrix(rhs_t, nd1) - model.matrix(rhs_t, nd1 %>% mutate(true_class = factor("High IC", levels = ref2)))
+  est <- drop(X %*% fit$coef); se <- sqrt(rowSums((X %*% fit$vcov) * X))
+  tibble(age = ages, profile = "Intermediate IC", method = label, value = exp(est), lo = exp(est - 1.96 * se), hi = exp(est + 1.96 * se)) }
+cont_hr <- imap_dfr(cont_fits, ~ hr_curve(.x, f_cont, .y))
+
+set.seed(seed)
+sub_d <- at_risk %>% slice_sample(n = min(150, nrow(at_risk))) %>% select(sex, education_cat, HNOCHROT)
+f_mn_cont <- as.formula(paste("state ~ period + true_class +", int_lin, "+", model_set[["M1"]]))
+mn_cont <- compact(list(Modal = tryCatch(bch_multinom(f_mn_cont, modal_w(pp)), error = function(e) NULL),
+                        BCH = tryCatch(bch_multinom(f_mn_cont, expand_bch(pp, lev2, bch2, ref2)), error = function(e) NULL)))
+rd_curve <- function(fit, label) { rhs_t <- delete.response(terms(fit$formula)); np <- length(waves_fu)
+  B <- rbind(fit$coef, MASS::mvrnorm(n_sim, fit$coef, fit$vcov))
+  map_dfr(ages[seq(1, 30, by = 2)], function(a) {
+    r <- lapply(c("Intermediate IC", "High IC"), function(pr) {
+      X <- model.matrix(rhs_t, tidyr::expand_grid(sub_d, period = factor(waves_fu, levels = waves_fu)) %>%
+                          mutate(hage = a, true_class = factor(pr, levels = ref2)))
+      apply(B, 1, function(b) mean(cif_from_multinom(X, b, np)[np, ])) })
+    rd <- 100 * (r[[1]] - r[[2]])
+    tibble(age = a, profile = "Intermediate IC", method = label, value = rd[1], lo = quantile(rd[-1], .025), hi = quantile(rd[-1], .975)) }) }
+cont_rd <- imap_dfr(mn_cont, ~ rd_curve(.x, .y))
+bind_rows(cont_hr %>% mutate(scale = "HR (log scale)"), cont_rd %>% mutate(scale = "Extra cases per 100 to T4")) %>%
+  mutate(method = factor(method, levels = c("Modal", "BCH"))) %>%
+  ggplot(aes(age, value, colour = method, fill = method)) + geom_vline(xintercept = 75, linetype = 3, colour = "grey50") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) + geom_line(linewidth = 0.9) + facet_wrap(~ scale, scales = "free_y") +
+  scale_colour_manual(values = c(Modal = "grey40", BCH = "#2c7fb8")) + scale_fill_manual(values = c(Modal = "grey40", BCH = "#2c7fb8")) +
+  labs(x = "Age at T1 (years)", y = NULL, colour = NULL, fill = NULL, title = "Intermediate vs High IC by age") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+## 10.5 LASA recruitment cohort
+
+```{r cohort}
+if (n_distinct(na.omit(at_risk$cohort)) > 1) {
+  fit_c <- function(d, lab, with_c) { d <- d %>% filter(!is.na(cohort)) %>% mutate(cohort = droplevels(cohort))
+    tryCatch(hr_table(bch_glm(if (with_c) update(f_int_g, . ~ . + cohort) else f_int_g, d, binomial("cloglog")), lab, "^Int_s"),
+             error = function(e) tibble(model = lab, term = c("Int_s1", "Int_s2"), HR = NA_real_, ci_low = NA_real_, ci_high = NA_real_)) }
+  bind_rows(fit_c(modal_w(pp_i), "Modal", FALSE), fit_c(modal_w(pp_i), "Modal + cohort", TRUE),
+            fit_c(pp_bch_i, "BCH", FALSE), fit_c(pp_bch_i, "BCH + cohort", TRUE)) %>%
+    mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high), term = recode(term, Int_s1 = "< 75", Int_s2 = ">= 75")) %>%
+    select(model, term, `HR (95% CI)`) %>% pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+    kt(caption = "Table 14. HR by age group without and with adjustment for cohort")
+}
+```
+
+# 11. Summary
+
+```{r summary}
+m1b <- hr_table(fits$M1$bch, "BCH"); m1m <- hr_table(fits$M1$modal, "Modal")
+ck <- cif_main %>% filter(wave == "K", method == "BCH")
+tibble(Result = c("Main sample", "Disability HR, Intermediate (M1, modal | BCH)", "OR death without disability, Intermediate (M1, BCH)",
+                  "Cumulative incidence to T4, High / Intermediate (BCH)", "Extra cases per 100 to T4 (BCH)", "Delta C over age + sex",
+                  "Delta AUC to T4 over age + sex", "Age-group interaction, p (BCH)", "Additive interaction, cases per 100 (BCH)"),
+       Value = c(sprintf("%d people, %d cases, %d deaths without disability", nrow(at_risk), sum(pp$event), sum(pp$state == "Death")),
+                 paste(fmt(m1m$HR, m1m$ci_low, m1m$ci_high), "|", fmt(m1b$HR, m1b$ci_low, m1b$ci_high)),
+                 with(mn_tab %>% filter(model == "BCH", outcome != "Disability"), fmt(OR, ci_low, ci_high)),
+                 paste(sprintf("%.1f %%", 100 * ck$cif[match(ref2, ck$profile)]), collapse = " / "),
+                 with(ck %>% filter(profile != "High IC"), fmt_pct(rd, rd_ci_low, rd_ci_high)),
+                 with(disc_tab %>% filter(reference == "Age + sex"), sprintf("%.3f (%.3f to %.3f)", dC, dC_low, dC_high)),
+                 with(disc_tab %>% filter(reference == "Age + sex"), sprintf("%.3f (%.3f to %.3f)", dAUC, dAUC_low, dAUC_high)),
+                 format.pval(wald_test(int_bch, L_of(int_bch, list(c("Int_s2", "Int_s1"))))["p_value"], digits = 2, eps = 0.001),
+                 with(add_int_tab %>% filter(method == "BCH"), sprintf("%.1f (%.1f to %.1f)", additive_interaction, ci_low, ci_high)))) %>%
+  kt(caption = "Main results")
+
+pp_fig <- pp %>% select(RespNr, period, state, event); at_risk_fig <- at_risk %>% select(RespNr, class_H)
+save(pp_fig, at_risk_fig, hr_seq, mn_tab, cif_main, disc_tab, hr_age, cif_age, add_int_tab, strat_tab, cont_hr, cont_rd,
+     file = file.path(out_dir, "results_disability.RData"))
+```
+
+```{r session}
+sessionInfo()
+```

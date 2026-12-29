@@ -1,0 +1,565 @@
+---
+title: "Intrinsic capacity profiles at T1 and all-cause mortality: BCH three-step survival analysis"
+author: "Candela Cameselle-Lago"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+root <- if (file.exists("R/setup.R")) "." else ".."
+knitr::opts_knit$set(root.dir = normalizePath(root))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+```{r libs}
+source("R/setup.R"); source("R/functions.R")
+library(timeROC)
+set.seed(seed)
+cat("Data source:", data_source, if (data_source == "simulated") "(synthetic data: results have no substantive meaning)", "\n")
+```
+
+# 1. Aims and analysis plan
+
+**Aim.** Estimate the association between the intrinsic capacity (IC) profile at T1 (LASA wave H, 2011-12) and all-cause mortality, on the relative and absolute scales.
+
+**Secondary aims.** (i) Whether the profile identifies people at risk equally in those aged < 75 and ≥ 75 years. (ii) Compare modal assignment (the label that would be used in practice) with the BCH correction for classification error.
+
+| Section | Content |
+|----|----|
+| 2 | Data, classification quality of the LPA, sample |
+| 3 | Descriptives and Kaplan-Meier |
+| 4 | Sequential adjustment, validation of the implementation, discrimination, 10-year truncation |
+| 5 | Model assumptions (M1) |
+| 6 | Absolute measures: 10-year standardised mortality, risk difference, RMST |
+| 7 | Modal assignment vs BCH |
+| 8 | Age group: interaction, additive scale, stratified models, Firth, continuous age, cohort |
+| 9 | Summary |
+
+**Models.** Cox models (modal assignment) and piecewise exponential models (PEM: Poisson regression on person-month data with a natural spline of time as baseline hazard), the latter with modal assignment and with BCH weights. The BCH model expands the data to one row per person and possible true profile, weighted by the corresponding element of D^-1^; `bch_glm()` maximises the weighted likelihood (negative weights allowed) and returns sandwich standard errors clustered by participant.
+
+# 2. Data, classification quality and sample
+
+```{r data}
+base <- read_base()
+post <- bch_weights(base %>% select(RespNr, class_H, all_of(prob3)) %>% mutate(class_H = as.character(class_H)), lev3, prob3, bch3)
+base <- base %>% left_join(post %>% select(RespNr, all_of(bch3)), by = "RespNr")
+cq <- classification_quality(base)
+knitr::kable(cbind(n = cq$n, cq$avepp), digits = 3,
+             caption = paste0("Mean posterior probability by assigned profile. Relative entropy = ", round(cq$entropy, 3)))
+knitr::kable(cq$D, digits = 3, caption = "Classification matrix D (rows: true profile; columns: assigned profile)")
+knitr::kable(cq$Dinv, digits = 3, caption = "D^-1: BCH weights (row: assigned profile of the person; column: true profile of the replicate)")
+```
+
+```{r sample}
+mort <- base %>% filter(vital_known %in% TRUE, !is.na(time), time > 0)
+n_vital <- nrow(mort)
+mort <- mort %>% filter(if_all(all_of(m1_covs), ~ !is.na(.x))) %>%
+  mutate(true_class = factor(as.character(class_H), levels = ref3),
+         age_group = factor(ifelse(hage < 75, "<75", ">=75"), levels = c("<75", ">=75")))
+mort_s <- mort %>% filter(if_all(all_of(all_covs), ~ !is.na(.x)))
+tibble(Step = c("Profile at T1 (LPA sample)", "  known vital status and valid follow-up time",
+                "  complete M1 covariates (main sample)", "  complete covariates for M2-M3 (sensitivity sample)"),
+       n = c(nrow(base), n_vital, nrow(mort), nrow(mort_s))) %>% kt(caption = "Participant flow")
+cat("Deaths:", sum(mort$died), "| median follow-up (years, reverse Kaplan-Meier):",
+    round(summary(survfit(Surv(time, 1 - died) ~ 1, data = mort))$table["median"], 1), "\n")
+```
+
+# 3. Descriptives
+
+```{r table1}
+mort %>% group_by(Profile = class_H) %>%
+  summarise(n = n(), `Age, mean (SD)` = sprintf("%.1f (%.1f)", mean(hage), sd(hage)),
+            `Women, %` = round(100 * mean(sex == "female"), 1), `Low education, %` = round(100 * mean(education_cat == "Low"), 1),
+            `Chronic diseases, mean` = round(mean(HNOCHROT), 2), `Loneliness, mean` = round(mean(Hlo, na.rm = TRUE), 2),
+            `Disability at T1, %` = round(100 * mean(disab_H, na.rm = TRUE), 1),
+            Deaths = sum(died), `Rate per 1000 p-y` = round(1000 * sum(died) / sum(time), 1), .groups = "drop") %>%
+  kt(caption = "Table 1. Characteristics at T1 and mortality by modal profile")
+
+mort %>% select(RespNr, class_H, all_of(unname(ind_vars))) %>% pivot_longer(all_of(unname(ind_vars)), names_to = "var") %>%
+  group_by(Indicator = factor(names(ind_vars)[match(var, ind_vars)], levels = names(ind_vars)), class_H) %>%
+  summarise(v = sprintf("%.2f (%.2f)", mean(value), sd(value)), .groups = "drop") %>%
+  pivot_wider(names_from = class_H, values_from = v) %>% arrange(Indicator) %>%
+  kt(caption = "Table 1b. LPA indicators by modal profile: mean (SD) of the standardised scores")
+mort %>% count(Age_group = age_group, Profile = class_H) %>% pivot_wider(names_from = Profile, values_from = n) %>%
+  kt(caption = "Participants by age group and profile")
+```
+
+```{r km, fig.height=5, fig.width=9}
+km_df_of <- function(fit) tibble(time = fit$time, surv = fit$surv, lower = fit$lower, upper = fit$upper,
+                                 strata = rep(names(fit$strata), fit$strata)) %>%
+  mutate(Profile = factor(str_extract(strata, paste(lev3, collapse = "|")), levels = lev3))
+km_all <- survfit(Surv(time, died) ~ class_H, data = mort)
+km_age <- survfit(Surv(time, died) ~ age_group + class_H, data = mort)
+bind_rows(km_df_of(km_all) %>% mutate(panel = "All"),
+          km_df_of(km_age) %>% mutate(panel = ifelse(grepl("<75", strata), "< 75 years", ">= 75 years"))) %>%
+  mutate(panel = factor(panel, levels = c("All", "< 75 years", ">= 75 years"))) %>%
+  ggplot(aes(time, surv, colour = Profile, fill = Profile)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.12, colour = NA) + geom_step(linewidth = 0.8) +
+  facet_wrap(~ panel) + scale_colour_manual(values = ic_colours) + scale_fill_manual(values = ic_colours) +
+  coord_cartesian(ylim = c(0, 1)) + labs(x = "Years since T1", y = "Survival", colour = NULL, fill = NULL,
+                                         title = "Kaplan-Meier survival by modal profile") +
+  theme_minimal() + theme(legend.position = "bottom")
+survdiff(Surv(time, died) ~ class_H, data = mort)
+```
+
+# 4. Sequential adjustment
+
+| Model | Adjustment | Role | Sample |
+|----|----|----|----|
+| Crude | None | Crude association | Main |
+| Age + sex | Age (natural spline), sex | Demographic confounders | Main |
+| Age + sex + education | \+ education | Socioeconomic confounder | Main |
+| **M1** | **+ number of chronic diseases** | **Main model** (confounders defined a priori) | **Main** |
+| M2 | M1 + loneliness | Sensitivity: possible confounder or mediator | Sensitivity |
+| M3 | M2 + lifestyle (BMI, smoking, alcohol, physical activity) | Sensitivity: possible mediators | Sensitivity |
+
+M2 and M3 are compared with M1 refitted in the sensitivity sample, so that the change in HR reflects the adjustment only.
+
+```{r models}
+age_knots <- attr(ns(mort$hage, df = 3), "knots"); age_bknots <- range(mort$hage)
+age_term  <- "ns(hage, knots = age_knots, Boundary.knots = age_bknots)"
+life_terms <- "bmi_cat + smoking + alcohol + pa_cat"
+model_set <- c(crude = "", age_sex = paste(age_term, "+ sex"), age_sex_edu = paste(age_term, "+ sex + education_cat"),
+               M1 = paste(age_term, "+ sex + education_cat + HNOCHROT"),
+               M2 = paste(age_term, "+ sex + education_cat + HNOCHROT + Hlo"),
+               M3 = paste(age_term, "+ sex + education_cat + HNOCHROT + Hlo +", life_terms))
+rhs <- function(covs, prof = "true_class") if (nzchar(covs)) paste(prof, "+", covs) else prof
+
+make_split <- function(d) {
+  sp <- survSplit(Surv(time, died) ~ ., data = d, cut = seq(1/12, max(d$time), by = 1/12)) %>%
+    mutate(expo = time - tstart, t_mid = (tstart + time) / 2)
+  list(raw = sp, mod = modal_w(sp), bch = expand_bch(sp, lev3, bch3, ref3))
+}
+sp_main <- make_split(mort); sp_sens <- make_split(mort_s)
+mort_split <- sp_main$raw; split_mod <- sp_main$mod; split_bch <- sp_main$bch
+time_knots <- quantile(mort$time[mort$died == 1], c(.25, .5, .75)); time_bknots <- c(0, max(mort_split$t_mid))
+base_spline <- "ns(t_mid, knots = time_knots, Boundary.knots = time_bknots)"
+f_pem <- function(covs, prof = "true_class") as.formula(paste("died ~", base_spline, "+", rhs(covs, prof)))
+fit_trio <- function(d, sp, covs) list(
+  cox = coxph(as.formula(paste("Surv(time, died) ~", rhs(covs))), data = d),
+  pem_modal = bch_glm(f_pem(covs), sp$mod, poisson(), offset = log(sp$mod$expo)),
+  pem_bch   = bch_glm(f_pem(covs), sp$bch, poisson(), offset = log(sp$bch$expo)))
+
+fits   <- map(model_set[c("crude", "age_sex", "age_sex_edu", "M1")], ~ fit_trio(mort, sp_main, .x))
+fits_s <- map(model_set[c("M1", "M2", "M3")], ~ fit_trio(mort_s, sp_sens, .x))
+stopifnot(max(abs(coef(glm(f_pem(model_set["M1"]), family = poisson, offset = log(expo), data = mort_split)) -
+                  fits$M1$pem_modal$coef)) < 1e-5)   # bch_glm with weights = 1 reproduces glm()
+
+hr_of <- function(fl, sample) imap_dfr(fl, ~ bind_rows(cox_table(.x$cox, "Cox modal"), hr_table(.x$pem_modal, "PEM modal"),
+                                                       hr_table(.x$pem_bch, "PEM BCH")) %>% mutate(adjustment = .y, sample = sample, .before = 1))
+hr_seq <- bind_rows(hr_of(fits, "Main"), hr_of(fits_s, "Sensitivity"))
+hr_seq %>% filter(sample == "Main") %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>%
+  select(adjustment, term, model, `HR (95% CI)`) %>% pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+  kt(caption = paste0("Table 2. Mortality HR vs High IC, main sample (n = ", nrow(mort), ", deaths = ", sum(mort$died), ")"))
+hr_seq %>% filter(sample == "Sensitivity", model != "PEM modal") %>% group_by(model, term) %>%
+  mutate(change_logHR_vs_M1_pct = round(100 * (log(HR) / log(HR[adjustment == "M1"]) - 1), 1)) %>% ungroup() %>%
+  mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(adjustment, term, model, `HR (95% CI)`, change_logHR_vs_M1_pct) %>%
+  pivot_wider(names_from = model, values_from = c(`HR (95% CI)`, change_logHR_vs_M1_pct)) %>%
+  kt(caption = paste0("Table 2b. Sensitivity: M1 refitted, M2 and M3 in the complete-covariate sample (n = ",
+                      nrow(mort_s), ", deaths = ", sum(mort_s$died), ")"))
+```
+
+**Validation with negative weights.** With weights equal to 1, `bch_glm()` reproduces `glm()` (checked above), which does not test the case with negative weights. In a saturated model (class only, no intercept) the weighted maximum likelihood has a closed form: the weighted proportion Σ w~is~ y~i~ / Σ w~is~, the classical BCH estimate (Bolck, Croon and Hagenaars 2004). The report stops if they differ.
+
+```{r bch_check}
+d10 <- mort %>% mutate(died10 = as.integer(died == 1 & time <= horizon))
+closed <- setNames(sapply(bch3, function(w) sum(d10[[w]] * d10$died10) / sum(d10[[w]])), lev3)
+fit_chk <- bch_glm(died10 ~ 0 + true_class, expand_bch(d10, lev3, bch3, ref3), binomial("logit"))
+bch_chk <- tibble(profile = ref3, closed_form = unname(closed[ref3]), bch_glm = plogis(unname(fit_chk$coef)),
+                  modal = as.numeric(tapply(d10$died10, d10$class_H, mean)[ref3]))
+stopifnot(max(abs(bch_chk$closed_form - bch_chk$bch_glm)) < 1e-6)
+kt(bch_chk, digits = 4, caption = paste0("10-year death by true profile: saturated BCH model vs closed-form BCH estimate. ",
+                                         "Participants with at least one negative weight: ", sum(rowSums(as.matrix(d10[bch3]) < 0) > 0), " of ", nrow(d10)))
+```
+
+**Test of each adjustment step** (likelihood ratio, Cox modal; Wald of the added coefficients, PEM BCH). They show whether the added variables are associated with mortality; they are not used to select the model.
+
+```{r step_tests}
+step_tab <- function(fl, sample) { nm <- names(fl)
+  map_dfr(2:length(nm), function(i) { a <- fl[[nm[i - 1]]]; b <- fl[[nm[i]]]
+    lr <- anova(a$cox, b$cox); wb <- step_wald(b$pem_bch, a$pem_bch)
+    tibble(sample = sample, step = paste(nm[i - 1], "->", nm[i]), df = lr[2, "Df"], chi2_LRT_modal = lr[2, "Chisq"],
+           p_LRT_modal = lr[2, "Pr(>|Chi|)"], chi2_Wald_BCH = wb["chi2"], p_Wald_BCH = wb["p_value"],
+           delta_AIC = AIC(b$cox) - AIC(a$cox)) }) }
+bind_rows(step_tab(fits, "Main"), step_tab(fits_s, "Sensitivity")) %>%
+  mutate(across(starts_with("p_"), ~ format.pval(.x, digits = 2, eps = 0.001))) %>%
+  kt(digits = 2, caption = "Test of each adjustment step against the previous model")
+```
+
+**Age + sex + each covariate separately** (sensitivity sample): percentage change of the log-HR, independent of the order of entry.
+
+```{r one_at_a_time}
+single_vars <- c(Education = "education_cat", `Chronic diseases` = "HNOCHROT", Loneliness = "Hlo",
+                 BMI = "bmi_cat", Smoking = "smoking", Alcohol = "alcohol", `Physical activity` = "pa_cat")
+as_s <- fit_trio(mort_s, sp_sens, model_set["age_sex"])
+ref_as <- bind_rows(cox_table(as_s$cox, "Cox modal"), hr_table(as_s$pem_bch, "PEM BCH")) %>% select(model, term, HR_ref = HR)
+imap_dfr(single_vars, function(v, lab) {
+  covs <- paste(model_set["age_sex"], "+", v)
+  cx <- coxph(as.formula(paste("Surv(time, died) ~", rhs(covs))), data = mort_s)
+  pb <- bch_glm(f_pem(covs), sp_sens$bch, poisson(), offset = log(sp_sens$bch$expo))
+  bind_rows(cox_table(cx, "Cox modal"), hr_table(pb, "PEM BCH")) %>% mutate(variable = lab)
+}) %>% left_join(ref_as, by = c("model", "term")) %>%
+  transmute(variable, model, term, HR, change_logHR_pct = round(100 * (log(HR) / log(HR_ref) - 1), 1)) %>%
+  pivot_wider(names_from = c(model, term), values_from = c(HR, change_logHR_pct)) %>%
+  kt(digits = 2, caption = "Age + sex + each covariate: HR and % change of the log-HR vs age + sex")
+```
+
+```{r forest, fig.height=5}
+hr_seq %>% mutate(label = factor(paste0(adjustment, ifelse(sample == "Sensitivity", " (sens.)", "")),
+                                 levels = rev(c(names(fits), paste0(names(fits_s), " (sens.)")))),
+                  model = factor(model, levels = c("Cox modal", "PEM modal", "PEM BCH"))) %>%
+  ggplot(aes(HR, label, colour = model)) + geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = ci_low, xmax = ci_high), position = position_dodge(width = 0.6), size = 0.3) +
+  facet_wrap(~ term) + scale_x_log10() +
+  scale_colour_manual(values = c("Cox modal" = "grey45", "PEM modal" = "grey70", "PEM BCH" = "#2c7fb8")) +
+  labs(x = "HR vs High IC (log scale)", y = NULL, colour = NULL, title = "Mortality HR by adjustment and method") +
+  theme_minimal() + theme(legend.position = "bottom")
+```
+
+## 4.1 Discrimination: added value of the profile
+
+Reference model vs the same model plus the profile, with modal assignment (discrimination evaluates the label observed in each person). Both measures use the 10-year horizon of the absolute measures:
+
+-   **Harrell's C truncated at 10 years** (`concordance(..., ymax = 10)`); the CI of Delta C uses the joint variance of both C on the same pairs.
+-   **Time-dependent AUC at 10 years** (cumulative/dynamic, inverse probability of censoring weights), `timeROC` (Blanche et al. 2013). CI of Delta AUC from the iid representation, as in `timeROC::compare()`.
+
+```{r discrimination}
+auc10 <- function(lp, d) timeROC(T = d$time, delta = d$died, marker = lp, cause = 1, weighting = "marginal",
+                                 times = horizon, iid = TRUE)
+col10 <- function(r) which.min(abs(r$times - horizon))
+ref_terms <- c(`Profile only` = "", `Age + sex` = paste(age_term, "+ sex"), `M1 without profile` = model_set[["M1"]])
+disc10_tab <- map_dfr(names(ref_terms), function(nm) {
+  b <- ref_terms[[nm]]
+  f1 <- coxph(as.formula(paste("Surv(time, died) ~", rhs(b))), data = mort)
+  r1 <- auc10(predict(f1, type = "lp"), mort); k <- col10(r1); a1 <- unname(r1$AUC[k])
+  if (!nzchar(b)) {                                  # profile alone vs no predictors (C = AUC = 0.5)
+    c1 <- concordance(f1, ymax = horizon); se_d <- unname(r1$inference$vect_sd_1[k])
+    return(tibble(reference = nm, C_ref = 0.5, C_profile = c1$concordance, dC = c1$concordance - 0.5,
+                  ci_low = dC - 1.96 * sqrt(c1$var), ci_high = dC + 1.96 * sqrt(c1$var),
+                  AUC_ref = 0.5, AUC_profile = a1, dAUC = a1 - 0.5, dAUC_low = dAUC - 1.96 * se_d, dAUC_high = dAUC + 1.96 * se_d))
+  }
+  f0 <- coxph(as.formula(paste("Surv(time, died) ~", b)), data = mort)
+  r0 <- auc10(predict(f0, type = "lp"), mort); a0 <- unname(r0$AUC[k])
+  se_d <- sd(r1$inference$mat_iid_rep_1[, k] - r0$inference$mat_iid_rep_1[, k]) / sqrt(r1$n)
+  cc <- concordance(f0, f1, ymax = horizon); cv <- coef(cc); vv <- vcov(cc)
+  d <- unname(cv[2] - cv[1]); se <- sqrt(vv[1, 1] + vv[2, 2] - 2 * vv[1, 2])
+  tibble(reference = nm, C_ref = unname(cv[1]), C_profile = unname(cv[2]), dC = d, ci_low = d - 1.96 * se, ci_high = d + 1.96 * se,
+         AUC_ref = a0, AUC_profile = a1, dAUC = a1 - a0, dAUC_low = dAUC - 1.96 * se_d, dAUC_high = dAUC + 1.96 * se_d)
+})
+disc10_tab %>% transmute(reference, C_ref, C_profile, `Delta C (95% CI)` = sprintf("%.3f (%.3f to %.3f)", dC, ci_low, ci_high),
+                         AUC_ref, AUC_profile, `Delta AUC 10 y (95% CI)` = sprintf("%.3f (%.3f to %.3f)", dAUC, dAUC_low, dAUC_high)) %>%
+  kt(caption = paste0("Table 3. 10-year discrimination with and without the profile (modal assignment). Cases (death < 10 y) = ",
+                      sum(mort$died == 1 & mort$time <= horizon), "; controls (alive at 10 y) = ", sum(mort$time > horizon)))
+```
+
+## 4.2 Sensitivity: HR with follow-up truncated at 10 years
+
+```{r hr_10y}
+trunc_at <- function(d, tau = horizon) d %>% mutate(died = as.integer(died == 1 & time <= tau), time = pmin(time, tau))
+mort10 <- trunc_at(mort); sp10 <- make_split(mort10)
+tk_full <- time_knots; tb_full <- time_bknots                     # baseline spline knots re-placed within 0-10 years
+time_knots <- quantile(mort10$time[mort10$died == 1], c(.25, .5, .75)); time_bknots <- c(0, max(sp10$raw$t_mid))
+fit10 <- fit_trio(mort10, sp10, model_set["M1"])
+time_knots <- tk_full; time_bknots <- tb_full
+hr10_tab <- bind_rows(
+  hr_seq %>% filter(sample == "Main", adjustment == "M1") %>% mutate(follow_up = "Complete"),
+  bind_rows(cox_table(fit10$cox, "Cox modal"), hr_table(fit10$pem_modal, "PEM modal"), hr_table(fit10$pem_bch, "PEM BCH")) %>%
+    mutate(follow_up = "Truncated at 10 years"))
+hr10_tab %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(follow_up, term, model, `HR (95% CI)`) %>%
+  pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+  kt(caption = paste0("M1 HR with complete and truncated follow-up (deaths within 10 years = ", sum(mort10$died), " of ", sum(mort$died), ")"))
+```
+
+# 5. Model assumptions (M1)
+
+```{r assumptions, fig.height=4}
+cox_m1 <- fits$M1$cox
+cox_lin <- coxph(Surv(time, died) ~ true_class + hage + sex + education_cat + HNOCHROT, data = mort)
+cox_age <- update(cox_lin, . ~ . - hage + ns(hage, df = 3))
+cox_chr <- update(cox_lin, . ~ . - HNOCHROT + ns(HNOCHROT, df = 3))
+tibble(test = c("Age: spline vs linear", "Chronic diseases: spline vs linear"),
+       p_value = c(anova(cox_lin, cox_age)[2, "Pr(>|Chi|)"], anova(cox_lin, cox_chr)[2, "Pr(>|Chi|)"]),
+       delta_AIC = c(AIC(cox_age) - AIC(cox_lin), AIC(cox_chr) - AIC(cox_lin))) %>% kt(caption = "Functional form (likelihood ratio)")
+
+map_dfr(c("km", "rank", "identity", "log"), function(tr) { z <- cox.zph(cox_m1, transform = tr)$table
+  tibble(transform = tr, term = rownames(z), p_value = z[, "p"]) }) %>%
+  filter(term %in% c("true_class", "GLOBAL")) %>% pivot_wider(names_from = term, values_from = p_value) %>%
+  kt(caption = "Proportional hazards: Schoenfeld test p-value by time transformation")
+km_df_of(km_all) %>% filter(surv > 0, surv < 1) %>%
+  ggplot(aes(log(time), log(-log(surv)), colour = Profile)) + geom_step() + scale_colour_manual(values = ic_colours) +
+  labs(x = "log(time)", y = "log(-log S(t))", colour = NULL, title = "log(-log) curves") + theme_minimal() + theme(legend.position = "bottom")
+
+# Proportional hazards under BCH: HR per period (0-4, 4-8, > 8 years), Wald test of equality
+per <- cut(split_bch$tstart, c(0, 4, 8, Inf), right = FALSE, labels = FALSE)
+split_bch_p <- split_bch
+for (k in 1:3) {
+  split_bch_p[[paste0("Int_p", k)]] <- as.numeric(split_bch$true_class == "Intermediate IC" & per == k)
+  split_bch_p[[paste0("Low_p", k)]] <- as.numeric(split_bch$true_class == "Low IC" & per == k)
+}
+fit_per <- bch_glm(f_pem(model_set["M1"], "Int_p1 + Int_p2 + Int_p3 + Low_p1 + Low_p2 + Low_p3"),
+                   split_bch_p, poisson(), offset = log(split_bch_p$expo))
+L_per <- L_of(fit_per, list(c("Int_p2", "Int_p1"), c("Int_p3", "Int_p1"), c("Low_p2", "Low_p1"), c("Low_p3", "Low_p1")))
+hr_table(fit_per, "PEM BCH", "^(Int|Low)_p") %>% mutate(period = rep(c("0-4 y", "4-8 y", "> 8 y"), 2)) %>%
+  select(term, period, HR, ci_low, ci_high) %>%
+  kt(digits = 2, caption = paste0("HR by period (BCH). Wald test of equality: p = ", signif(wald_test(fit_per, L_per)["p_value"], 2)))
+
+dfb <- residuals(cox_m1, type = "dfbetas")[, grep("^true_class", names(coef(cox_m1))), drop = FALSE]
+tibble(coefficient = colnames(dfb), max_abs_dfbetas = apply(abs(dfb), 2, max), n_above_0.2 = colSums(abs(dfb) > 0.2)) %>% kt()
+cat("Deviance residuals |r| > 2.5:", sum(abs(residuals(cox_m1, type = "deviance")) > 2.5), "of", nrow(mort),
+    "| events per parameter:", round(sum(mort$died) / length(coef(cox_m1)), 1), "\n")
+```
+
+# 6. Absolute measures (M1)
+
+G-computation: the 10-year mortality the whole sample would have if everyone belonged to each profile, keeping their covariates, and the risk difference vs High IC (extra deaths per 100). 95% CIs by simulation of the coefficients (`r n_sim` draws).
+
+```{r absolute, fig.height=4.5}
+risk_main <- bind_rows(gcomp_risk(fits$M1$pem_modal, mort) %>% mutate(method = "Modal"),
+                       gcomp_risk(fits$M1$pem_bch, mort) %>% mutate(method = "BCH"))
+risk_main %>% mutate(`10-y mortality, % (95% CI)` = fmt_pct(risk, ci_low, ci_high),
+                     `Extra deaths per 100 (95% CI)` = ifelse(profile == "High IC", "ref", fmt_pct(rd, rd_ci_low, rd_ci_high))) %>%
+  select(profile, method, starts_with("10-y"), starts_with("Extra")) %>%
+  pivot_wider(names_from = method, values_from = c(starts_with("10-y"), starts_with("Extra")), names_glue = "{.value}: {method}") %>%
+  kt(caption = "Table 4. Standardised 10-year mortality and risk difference vs High IC (M1): BCH (main estimate) and modal")
+
+curv <- list(Modal = gcomp_curves(fits$M1$pem_modal, mort)$All, BCH = gcomp_curves(fits$M1$pem_bch, mort)$All)
+imap_dfr(curv, ~ .x$curves %>% mutate(method = .y)) %>%
+  mutate(method = factor(method, levels = c("Modal", "BCH")), profile = factor(profile, levels = lev3)) %>%
+  ggplot(aes(time, surv, colour = profile, fill = profile)) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.15, colour = NA) + geom_line(linewidth = 0.8) +
+  facet_wrap(~ method) + scale_colour_manual(values = ic_colours) + scale_fill_manual(values = ic_colours) +
+  coord_cartesian(ylim = c(0, 1)) + labs(x = "Years since T1", y = "Standardised survival", colour = NULL, fill = NULL,
+                                         title = "Standardised survival curves (M1)") + theme_minimal() + theme(legend.position = "bottom")
+imap_dfr(curv, ~ .x$rmst %>% mutate(method = .y, .before = 1)) %>% select(-group) %>%
+  kt(digits = 2, caption = "Table S1. Standardised 10-year RMST (years) and years lost vs High IC (M1)")
+risk_main %>% group_by(method) %>% mutate(rr = risk / risk[profile == "High IC"]) %>% ungroup() %>% filter(profile != "High IC") %>%
+  transmute(method, profile, `10-y risk ratio` = rr, `Attributable fraction in the exposed, %` = 100 * rd / risk) %>%
+  kt(digits = 2, caption = "Table S2. 10-year risk ratio and attributable fraction in the exposed (M1)")
+```
+
+# 7. Modal assignment vs BCH
+
+Modal assignment answers the clinical question (prognosis of a person *labelled* with a profile, classification error included); BCH answers the inferential one (association of *belonging* to a profile with the outcome). Summarised as the ratio HR modal / HR BCH.
+
+```{r modal_bch}
+hr_seq %>% filter(model != "Cox modal") %>% mutate(model = recode(model, `PEM modal` = "Modal", `PEM BCH` = "BCH")) %>%
+  select(sample, adjustment, term, model, HR) %>% pivot_wider(names_from = model, values_from = HR) %>%
+  mutate(`HR modal / HR BCH` = Modal / BCH) %>% kt(digits = 2, caption = "Table 5. HR modal vs BCH (PEM) by adjustment")
+```
+
+# 8. Age group
+
+Relative (HR) and absolute (10-year risk difference) scales. Exploratory: at T1, participants ≥ 75 are mainly from the 1992 cohort and are selected survivors (section 8.6).
+
+## 8.1 Profile × age-group interaction
+
+```{r age_int}
+add_int <- function(d) d %>% mutate(
+  Int_s1 = as.numeric(true_class == "Intermediate IC" & age_group == "<75"),
+  Int_s2 = as.numeric(true_class == "Intermediate IC" & age_group == ">=75"),
+  Low_s1 = as.numeric(true_class == "Low IC" & age_group == "<75"),
+  Low_s2 = as.numeric(true_class == "Low IC" & age_group == ">=75"))
+int_terms <- "Int_s1 + Int_s2 + Low_s1 + Low_s2"
+covs_m1g <- paste(model_set["M1"], "+ age_group")
+cox_m1g <- coxph(as.formula(paste("Surv(time, died) ~ true_class +", covs_m1g)), data = mort)
+cox_int <- coxph(as.formula(paste("Surv(time, died) ~ true_class * age_group +", model_set["M1"])), data = mort)
+lrt_int <- anova(cox_m1g, cox_int)
+f_int_g <- as.formula(paste("died ~", base_spline, "+", int_terms, "+", covs_m1g))
+split_mod_i <- add_int(split_mod); split_bch_i <- add_int(split_bch)
+int_g_modal <- bch_glm(f_int_g, split_mod_i, poisson(), offset = log(split_mod_i$expo))
+int_g_bch   <- bch_glm(f_int_g, split_bch_i, poisson(), offset = log(split_bch_i$expo))
+pairs_all <- list(c("Int_s2", "Int_s1"), c("Low_s2", "Low_s1"))
+w_int <- function(fit) bind_rows(`Global (2 df)` = wald_test(fit, L_of(fit, pairs_all)),
+                                 `Intermediate IC` = wald_test(fit, L_of(fit, pairs_all[1])),
+                                 `Low IC` = wald_test(fit, L_of(fit, pairs_all[2])), .id = "contrast")
+bind_rows(tibble(method = "Cox modal (LRT)", contrast = "Global (2 df)", chi2 = lrt_int[2, "Chisq"], df = lrt_int[2, "Df"], p_value = lrt_int[2, "Pr(>|Chi|)"]),
+          w_int(int_g_modal) %>% mutate(method = "PEM modal (Wald)", .before = 1),
+          w_int(int_g_bch) %>% mutate(method = "PEM BCH (Wald)", .before = 1)) %>%
+  kt(caption = "Table 6. Test of the profile × age-group interaction (H0: same HR in < 75 and ≥ 75)")
+hr_age <- bind_rows(hr_table(int_g_modal, "Modal", "^(Int|Low)_s"), hr_table(int_g_bch, "BCH", "^(Int|Low)_s")) %>%
+  mutate(profile = ifelse(grepl("^Int", term), "Intermediate IC", "Low IC"), group = ifelse(grepl("s1$", term), "<75", ">=75"))
+hr_age %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(method = model, profile, group, `HR (95% CI)`) %>%
+  pivot_wider(names_from = group, values_from = `HR (95% CI)`) %>% kt(caption = "Table 7. HR vs High IC by age group (interaction model, M1)")
+```
+
+## 8.2 Absolute scale by age group
+
+10-year mortality standardised within each age group. **Additive interaction**: RD(≥ 75) − RD(< 75), with the same coefficient simulations for both groups.
+
+```{r age_abs, fig.height=4.5}
+risk_age <- bind_rows(gcomp_risk(int_g_modal, mort, add_int, by = "age_group", keep_sims = TRUE) %>% mutate(method = "Modal"),
+                      gcomp_risk(int_g_bch, mort, add_int, by = "age_group", keep_sims = TRUE) %>% mutate(method = "BCH")) %>%
+  mutate(method = factor(method, levels = c("Modal", "BCH")))
+risk_age %>% mutate(`10-y mortality, %` = fmt_pct(risk, ci_low, ci_high),
+                    `Extra deaths per 100` = ifelse(profile == "High IC", "ref", fmt_pct(rd, rd_ci_low, rd_ci_high))) %>%
+  select(method, group, profile, starts_with("10-y"), starts_with("Extra")) %>%
+  kt(caption = "Table 8. Standardised 10-year mortality and risk difference by age group")
+add_int_tab <- risk_age %>% filter(profile != "High IC") %>% group_by(method, profile) %>%
+  summarise(RD_under75 = 100 * rd[group == "<75"], RD_75plus = 100 * rd[group == ">=75"],
+            d = list(100 * (.rd_sims[[which(group == ">=75")]] - .rd_sims[[which(group == "<75")]])), .groups = "drop") %>%
+  mutate(additive_interaction = RD_75plus - RD_under75, ci_low = map_dbl(d, ~ quantile(.x, .025)),
+         ci_high = map_dbl(d, ~ quantile(.x, .975)), p_approx = map_dbl(d, ~ 2 * min(mean(.x <= 0), mean(.x >= 0)))) %>% select(-d)
+add_int_tab %>% kt(digits = 1, caption = "Table 9. Additive interaction: difference between age groups in extra deaths per 100 (≥ 75 − < 75)")
+risk_age <- risk_age %>% select(-.sims, -.rd_sims)
+ggplot(risk_age, aes(profile, 100 * risk, colour = profile)) +
+  geom_pointrange(aes(ymin = 100 * ci_low, ymax = 100 * ci_high)) + facet_grid(method ~ group) +
+  scale_colour_manual(values = ic_colours) + labs(x = NULL, y = "10-year mortality (%)", title = "Standardised 10-year mortality by age group") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+## 8.3 Sensitivity: models stratified by age group
+
+M1 fitted separately in each group, with BCH weights from the global D and from D recomputed within the group.
+
+```{r age_strat}
+covs_strat <- "ns(hage, df = 2) + sex + education_cat + HNOCHROT"
+strat_fit <- function(g) {
+  d <- mort %>% filter(age_group == g); ids <- d$RespNr
+  sp <- mort_split %>% filter(RespNr %in% ids)
+  w_g <- bch_weights(post %>% filter(RespNr %in% ids), lev3, prob3, bch3)
+  sp_g <- sp %>% select(-all_of(bch3)) %>% left_join(w_g %>% select(RespNr, all_of(bch3)), by = "RespNr")
+  f <- f_pem(covs_strat)
+  list(n = nrow(d), deaths = sum(d$died), D = attr(w_g, "D"),
+       tab = bind_rows(
+         cox_table(coxph(as.formula(paste("Surv(time, died) ~ true_class +", covs_strat)), data = d), "Cox modal"),
+         hr_table(bch_glm(f, modal_w(sp), poisson(), offset = log(sp$expo)), "PEM modal"),
+         { e <- expand_bch(sp, lev3, bch3, ref3); hr_table(bch_glm(f, e, poisson(), offset = log(e$expo)), "PEM BCH (global D)") },
+         { e <- expand_bch(sp_g, lev3, bch3, ref3); hr_table(bch_glm(f, e, poisson(), offset = log(e$expo)), "PEM BCH (group D)") }) %>%
+         mutate(group = g))
+}
+strat <- map(setNames(c("<75", ">=75"), c("<75", ">=75")), strat_fit)
+strat_tab <- map_dfr(strat, "tab")
+strat_tab %>% mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(model, term, group, `HR (95% CI)`) %>%
+  pivot_wider(names_from = group, values_from = `HR (95% CI)`) %>% kt(caption = "Table 10. HR vs High IC in models stratified by age group")
+```
+
+## 8.4 Sensitivity: sparse-data bias (Firth penalisation)
+
+Applied to the PEM with modal assignment (it cannot be applied to BCH because of the negative weights).
+
+```{r firth}
+if (requireNamespace("brglm2", quietly = TRUE)) {
+  hr_glm <- function(g, label, pattern) { b <- coef(g); se <- sqrt(diag(vcov(g))); k <- grepl(pattern, names(b))
+    tibble(estimate = label, term = sub(".*true_class", "", names(b)[k]), HR = exp(b[k]),
+           ci_low = exp(b[k] - 1.96 * se[k]), ci_high = exp(b[k] + 1.96 * se[k])) }
+  fit_both <- function(f, d, pattern, model) bind_rows(
+    hr_glm(glm(f, family = poisson, offset = log(expo), data = d), "Maximum likelihood", pattern),
+    hr_glm(glm(f, family = poisson, offset = log(expo), data = d, method = brglm2::brglmFit, type = "AS_mean"), "Firth", pattern)) %>%
+    mutate(model = model, .before = 1)
+  bind_rows(fit_both(f_int_g, split_mod_i, "^(Int|Low)_s", "Interaction (M1)"),
+            fit_both(f_pem(covs_strat), split_mod %>% filter(age_group == "<75"), "^true_class", "Stratified < 75") %>%
+              mutate(term = paste0(term, ", < 75"))) %>%
+    mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(model, term, estimate, `HR (95% CI)`) %>%
+    pivot_wider(names_from = estimate, values_from = `HR (95% CI)`) %>%
+    kt(caption = "Table 11. Modal HR by maximum likelihood and with Firth penalisation")
+} else cat("Install brglm2 for the Firth sensitivity analysis.\n")
+```
+
+## 8.5 Sensitivity: continuous age
+
+Linear profile × age interaction (age centred at 75), with the main effect of age as a spline. HR and 10-year risk difference by age, standardised over a random subsample of 150 participants; curves drawn within the 5th-95th age percentiles of each profile.
+
+```{r age_cont, fig.height=4.5}
+f_cont <- as.formula(paste("died ~", base_spline, "+ true_class +", age_term,
+                          "+ I((true_class == 'Intermediate IC') * (hage - 75)) + I((true_class == 'Low IC') * (hage - 75))",
+                          "+ sex + education_cat + HNOCHROT"))
+safe_fit <- function(d) tryCatch(bch_glm(f_cont, d, poisson(), offset = log(d$expo)),
+                                 error = function(e) { warning("Model not estimable: ", conditionMessage(e)); NULL })
+cont_fits <- compact(list(Modal = safe_fit(split_mod), BCH = safe_fit(split_bch)))
+imap_dfr(cont_fits, function(fit, m) { nm <- names(fit$coef); k <- grepl("^I\\(\\(true_class", nm)
+  b <- fit$coef[k]; se <- sqrt(diag(fit$vcov))[k]
+  tibble(method = m, profile = ifelse(grepl("Low", nm[k]), "Low IC", "Intermediate IC"),
+         `HR ratio per 5 years` = exp(5 * b), ci_low = exp(5 * (b - 1.96 * se)), ci_high = exp(5 * (b + 1.96 * se))) }) %>%
+  kt(digits = 2, caption = "Change of the HR vs High IC per 5 years of age")
+
+age_range <- function(prof) { a <- mort$hage[mort$class_H == prof]; seq(quantile(a, .05), quantile(a, .95), length.out = 30) }
+ref_cov <- tibble(sex = factor("male", levels = levels(mort$sex)), education_cat = factor("Low", levels = levels(mort$education_cat)),
+                  HNOCHROT = 0, t_mid = 1)
+hr_curve <- function(fit, prof, label) {
+  ages <- age_range(prof); rhs_t <- delete.response(terms(fit$formula))
+  nd1 <- ref_cov %>% slice(rep(1, length(ages))) %>% mutate(hage = ages, true_class = factor(prof, levels = ref3))
+  X <- model.matrix(rhs_t, nd1) - model.matrix(rhs_t, nd1 %>% mutate(true_class = factor("High IC", levels = ref3)))
+  est <- drop(X %*% fit$coef); se <- sqrt(rowSums((X %*% fit$vcov) * X))
+  tibble(age = ages, profile = prof, method = label, value = exp(est), lo = exp(est - 1.96 * se), hi = exp(est + 1.96 * se))
+}
+set.seed(seed)
+sub_m <- mort %>% slice_sample(n = min(150, nrow(mort))) %>% select(sex, education_cat, HNOCHROT)
+rd_curve <- function(fit, prof, label, horizon_y = horizon) {
+  months <- tibble(t_mid = (seq_len(12 * horizon_y) - 0.5) / 12)
+  ages <- age_range(prof)[seq(1, 30, by = 2)]; rhs_t <- delete.response(terms(fit$formula))
+  B <- rbind(fit$coef, MASS::mvrnorm(n_sim, fit$coef, fit$vcov))
+  map_dfr(ages, function(a) {
+    r <- lapply(c(prof, "High IC"), function(p) {
+      nd <- tidyr::expand_grid(sub_m %>% mutate(.id = row_number()), months) %>% mutate(hage = a, true_class = factor(p, levels = ref3))
+      colMeans(1 - exp(-rowsum(exp(model.matrix(rhs_t, nd) %*% t(B)) / 12, nd$.id)))
+    })
+    rd <- 100 * (r[[1]] - r[[2]])
+    tibble(age = a, profile = prof, method = label, value = rd[1], lo = quantile(rd[-1], .025), hi = quantile(rd[-1], .975))
+  })
+}
+profs <- c("Intermediate IC", "Low IC")
+cont_hr <- imap_dfr(cont_fits, function(fit, m) map_dfr(profs, ~ hr_curve(fit, .x, m)))
+cont_rd <- imap_dfr(cont_fits, function(fit, m) map_dfr(profs, ~ rd_curve(fit, .x, m)))
+plot_cont <- function(df, ylab, title, h0, log_y = FALSE) {
+  p <- ggplot(df %>% mutate(method = factor(method, levels = c("Modal", "BCH"))), aes(age, value, colour = method, fill = method)) +
+    geom_hline(yintercept = h0, linetype = 2) + geom_vline(xintercept = 75, linetype = 3, colour = "grey50") +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) + geom_line(linewidth = 0.9) +
+    facet_wrap(~ profile, scales = "free_y") +
+    scale_colour_manual(values = c(Modal = "grey40", BCH = "#2c7fb8")) + scale_fill_manual(values = c(Modal = "grey40", BCH = "#2c7fb8")) +
+    labs(x = "Age at T1 (years)", y = ylab, colour = NULL, fill = NULL, title = title) + theme_minimal() + theme(legend.position = "bottom")
+  if (log_y) p + scale_y_log10() else p
+}
+plot_cont(cont_hr, "HR vs High IC (log scale)", "Profile HR by age", 1, TRUE)
+plot_cont(cont_rd, "Extra deaths per 100 at 10 years", "10-year risk difference by age", 0)
+```
+
+## 8.6 LASA recruitment cohort
+
+If survivor selection of the older cohort changes the profile-mortality association, adjusting for cohort should change the HRs by age group.
+
+```{r cohort}
+mort %>% count(age_group, cohort) %>% group_by(age_group) %>% mutate(pct = round(100 * n / sum(n), 1)) %>%
+  kt(caption = "Recruitment cohort by age group")
+if (n_distinct(na.omit(mort$cohort)) > 1) {
+  ids_c <- mort$RespNr[!is.na(mort$cohort)]
+  fit_c <- function(sp, lab, with_c) { sp <- sp %>% filter(RespNr %in% ids_c) %>% mutate(cohort = droplevels(cohort))
+    hr_table(bch_glm(if (with_c) update(f_int_g, . ~ . + cohort) else f_int_g, sp, poisson(), offset = log(sp$expo)), lab, "^(Int|Low)_s") }
+  bind_rows(fit_c(split_mod_i, "Modal", FALSE), fit_c(split_mod_i, "Modal + cohort", TRUE),
+            fit_c(split_bch_i, "BCH", FALSE), fit_c(split_bch_i, "BCH + cohort", TRUE)) %>%
+    mutate(`HR (95% CI)` = fmt(HR, ci_low, ci_high)) %>% select(model, term, `HR (95% CI)`) %>%
+    pivot_wider(names_from = model, values_from = `HR (95% CI)`) %>%
+    kt(caption = "Table 12. HR by age group without and with adjustment for recruitment cohort")
+}
+```
+
+# 9. Summary
+
+```{r summary}
+m1b <- hr_seq %>% filter(sample == "Main", adjustment == "M1", model == "PEM BCH")
+m1m <- hr_seq %>% filter(sample == "Main", adjustment == "M1", model == "PEM modal")
+rb <- risk_main %>% filter(method == "BCH")
+tibble(
+  Result = c("Sample", "HR Intermediate (M1, modal | BCH)", "HR Low (M1, modal | BCH)", "10-y mortality High / Int / Low (BCH)",
+             "Extra deaths per 100, Int | Low (BCH)", "Age-group interaction, p (BCH, 2 df)", "Delta C at 10 y over age + sex",
+             "Delta AUC at 10 y over age + sex"),
+  Value = c(sprintf("%d participants, %d deaths", nrow(mort), sum(mort$died)),
+            paste(fmt(m1m$HR[1], m1m$ci_low[1], m1m$ci_high[1]), "|", fmt(m1b$HR[1], m1b$ci_low[1], m1b$ci_high[1])),
+            paste(fmt(m1m$HR[2], m1m$ci_low[2], m1m$ci_high[2]), "|", fmt(m1b$HR[2], m1b$ci_low[2], m1b$ci_high[2])),
+            paste(sprintf("%.1f %%", 100 * rb$risk[match(ref3, rb$profile)]), collapse = " / "),
+            with(rb %>% filter(profile != "High IC") %>% arrange(desc(profile)), paste(fmt_pct(rd, rd_ci_low, rd_ci_high), collapse = " | ")),
+            format.pval(wald_test(int_g_bch, L_of(int_g_bch, pairs_all))["p_value"], digits = 2, eps = 0.001),
+            with(disc10_tab %>% filter(reference == "Age + sex"), sprintf("%.3f (%.3f to %.3f)", dC, ci_low, ci_high)),
+            with(disc10_tab %>% filter(reference == "Age + sex"), sprintf("%.3f (%.3f to %.3f)", dAUC, dAUC_low, dAUC_high)))) %>%
+  kt(caption = "Main results")
+
+mort_fig <- mort %>% select(RespNr, class_H, time, died, age_group)
+save(mort_fig, hr_seq, risk_main, curv, disc10_tab, hr10_tab, hr_age, risk_age, add_int_tab, strat_tab, cont_hr, cont_rd,
+     file = file.path(out_dir, "results_mortality.RData"))
+```
+
+```{r session}
+sessionInfo()
+```
